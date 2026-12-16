@@ -1,5 +1,15 @@
 # KGPlatform Implementation Status
 
+## Private Telecom Knowledge Map extension
+
+- PostgreSQL 16 + pgvector/ltree/pg_trgm schema is the Knowledge Map system of record; source files have configurable retention (default 30 days).
+- Neo4j, Qdrant and Fuseki are idempotent projections driven from a transactional PostgreSQL outbox.
+- OpenShift resources include a PostgreSQL StatefulSet/PVC, API deployment, and narrowly scoped network policies.
+- Phase-two baseline implemented: conservative in-process masking before model calls (credentials, tokens, email, explicitly labeled subscriber numbers, and PEM private keys), evidence-quote checks for entities/relationships, plus known-term retrieval to inform extraction. Remaining telecom hardening: OAuth Proxy/group roles (groups are not provisioned yet), ClamAV and broader document sanitization, Docling/OCR, human review/release workflow, metrics/query compiler, and NUMA-aware inference deployment.
+- Runtime PostgreSQL/Docker integration still needs an environment with Docker or an OpenShift namespace and in-cluster model/store endpoints for end-to-end verification.
+
+---
+
 ## ✅ Completed
 
 ### Scaffolding & Orchestration

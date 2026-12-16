@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import httpx
 from knowledge_map.pipeline import KnowledgeMapPipeline, _json_from_text
+from knowledge_map.postgres_store import _taxonomy_paths
 
 
 class PipelineTests(unittest.TestCase):
@@ -19,11 +20,14 @@ class PipelineTests(unittest.TestCase):
             root = Path(tmp)
             inbox, data = root / "inbox", root / "output"
             inbox.mkdir()
-            (inbox / "policy.txt").write_text("The Safety Office owns the incident policy.", encoding="utf-8")
+            (inbox / "policy.txt").write_text(
+                "The Safety Office owns the incident policy. Contact alice@example.org; password=topsecret99.",
+                encoding="utf-8")
             pipeline = KnowledgeMapPipeline(inbox, data, "http://unused/v1", "test")
             responses = [
                 {"topics": ["Safety"], "concepts": [{"name": "Incident policy", "definition": "Response rules", "type": "Policy"}],
-                 "entities": [{"name": "Safety Office", "type": "Team"}, {"name": "Incident policy", "type": "Policy"}],
+                 "entities": [{"name": "Safety Office", "type": "Team", "verbatim_quote": "The Safety Office"},
+                              {"name": "Incident policy", "type": "Policy", "verbatim_quote": "the incident policy"}],
                  "relationships": [{"source": "Safety Office", "predicate": "owns", "target": "Incident policy", "evidence": "owns the incident policy"}]},
                 {"taxonomy": [{"name": "Safety", "description": "Safety governance", "parent": None}],
                  "ontology": {"concepts": [{"name": "Incident policy", "definition": "Response rules", "type": "Policy"}],
@@ -45,6 +49,8 @@ class PipelineTests(unittest.TestCase):
             duplicate = pipeline.run_batch()
             self.assertEqual(duplicate["processed_count"], 0)
             self.assertEqual(len(calls), 2)
+            self.assertNotIn("alice@example.org", " ".join(calls))
+            self.assertNotIn("topsecret99", " ".join(calls))
 
     def test_large_corpus_synthesis_uses_hierarchical_passes(self):
         with TemporaryDirectory() as tmp:
@@ -81,9 +87,37 @@ class PipelineTests(unittest.TestCase):
                      "edges": [{"source": "team a", "predicate": "supports", "target": "system b",
                                 "documents": ["a.txt"]}]}
             pipeline.embed_texts = lambda texts: [[1.0, 0.0] for _ in texts]
-            index = pipeline._semantic_index(graph)
+            index = pipeline._semantic_index(graph,
+                [{"name": "Radio Access", "description": "RAN domain", "parent": None}],
+                {"concepts": [{"name": "Handover", "definition": "Cell transition", "type": "Procedure"}]})
             self.assertEqual(index["dimension"], 2)
-            self.assertEqual(len(index["items"]), 3)
+            self.assertEqual(len(index["items"]), 5)
+            self.assertEqual({item["kind"] for item in index["items"]},
+                             {"entity", "relationship", "taxonomy", "concept"})
+
+    def test_evidence_quotes_must_be_nonempty_and_supported(self):
+        source = "The Safety Office owns the incident policy."
+        facts = {"topics": ["Safety"], "concepts": [],
+                 "entities": [{"name": "Safety Office", "type": "Team", "verbatim_quote": ""},
+                             {"name": "Incident policy", "type": "Policy", "verbatim_quote": "incident policy"}],
+                 "relationships": [{"source": "Safety Office", "predicate": "owns", "target": "Policy",
+                                    "verbatim_quote": "The Safety Office owns the incident policy."},
+                                   {"source": "Unknown", "predicate": "owns", "target": "Policy",
+                                    "verbatim_quote": "Unknown owns the policy"}]}
+        verified, rejected = KnowledgeMapPipeline._verify_fact_quotes(facts, source)
+        self.assertEqual(rejected, 2)
+        self.assertEqual([item["name"] for item in verified["entities"]], ["Incident policy"])
+        self.assertEqual(len(verified["relationships"]), 1)
+
+    def test_taxonomy_paths_are_normalized_and_hierarchical(self):
+        paths = _taxonomy_paths([
+            {"name": "Region", "parent": None},
+            {"name": "West & Central", "parent": "Region"},
+            {"name": "Mumbai 01", "parent": "West & Central"},
+        ])
+        self.assertEqual(paths["region"], "region")
+        self.assertEqual(paths["west & central"], "region.west_central")
+        self.assertEqual(paths["mumbai 01"], "region.west_central.mumbai_01")
 
     def test_graph_merges_entities_across_documents(self):
         graph = KnowledgeMapPipeline._graph([

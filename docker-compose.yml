@@ -1,4 +1,26 @@
 services:
+  # PostgreSQL is the knowledge-map system of record; the legacy graph stores
+  # receive rebuildable projections through the transactional outbox.
+  knowledge-map-postgres:
+    profiles: ["knowledge-map"]
+    image: pgvector/pgvector:pg16
+    container_name: kgplatform-knowledge-map-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${KNOWLEDGE_MAP_POSTGRES_DB:-knowledge_map}
+      POSTGRES_USER: ${KNOWLEDGE_MAP_POSTGRES_USER:-kgmap}
+      POSTGRES_PASSWORD: ${KNOWLEDGE_MAP_POSTGRES_PASSWORD:-local-only-change-me}
+    volumes:
+      - ./data/knowledge-map/postgres:/var/lib/postgresql/data
+      - ./services/knowledge_map/schema.sql:/docker-entrypoint-initdb.d/001-knowledge-map.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - kgplatform
+
   # Optional CPU-only batch document intake and knowledge-map generation.
   # Run with: docker compose --profile knowledge-map up -d knowledge-map-api
   knowledge-map-api:
@@ -13,6 +35,8 @@ services:
     environment:
       - DOCUMENT_INBOX=/data/inbox
       - KNOWLEDGE_MAP_DATA=/data/output
+      - DATABASE_URL=${KNOWLEDGE_MAP_DATABASE_URL:-postgresql://${KNOWLEDGE_MAP_POSTGRES_USER:-kgmap}:${KNOWLEDGE_MAP_POSTGRES_PASSWORD:-local-only-change-me}@knowledge-map-postgres:5432/${KNOWLEDGE_MAP_POSTGRES_DB:-knowledge_map}}
+      - RAW_DOCUMENT_RETENTION_DAYS=${RAW_DOCUMENT_RETENTION_DAYS:-30}
       - VLLM_BASE_URL=${VLLM_BASE_URL:-http://vllm:8000/v1}
       - VLLM_MODEL=${VLLM_MODEL:-auto}
       - VLLM_EXTRACTION_BASE_URL=${VLLM_EXTRACTION_BASE_URL:-}
@@ -23,11 +47,31 @@ services:
       - EMBEDDING_BASE_URL=${EMBEDDING_BASE_URL:-}
       - EMBEDDING_MODEL=${EMBEDDING_MODEL:-bge-m3:latest}
       - EMBEDDING_API_KEY=${EMBEDDING_API_KEY:-}
+      - PROJECT_TO_LEGACY_STACK=${KNOWLEDGE_MAP_PROJECT_TO_LEGACY_STACK:-true}
+      - NEO4J_URI=${KNOWLEDGE_MAP_NEO4J_URI:-bolt://neo4j:7687}
+      - NEO4J_USER=${NEO4J_USER:-neo4j}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:-changeme}
+      - QDRANT_URL=${KNOWLEDGE_MAP_QDRANT_URL:-http://qdrant:6333}
+      - QDRANT_COLLECTION=${KNOWLEDGE_MAP_QDRANT_COLLECTION:-knowledge-map}
+      - QDRANT_API_KEY=${QDRANT_API_KEY:-}
+      - FUSEKI_URL=${KNOWLEDGE_MAP_FUSEKI_URL:-http://fuseki:3030}
+      - FUSEKI_DATASET=${KNOWLEDGE_MAP_FUSEKI_DATASET:-knowledge-map}
+      - FUSEKI_USER=${FUSEKI_USER:-admin}
+      - FUSEKI_PASSWORD=${FUSEKI_PASSWORD:-${FUSEKI_ADMIN_PASSWORD:-admin}}
       - API_BEARER_TOKEN=${KNOWLEDGE_MAP_API_TOKEN:-}
       - REQUIRE_API_TOKEN=${REQUIRE_KNOWLEDGE_MAP_API_TOKEN:-false}
       - SCAN_INTERVAL_SECONDS=${SCAN_INTERVAL_SECONDS:-60}
     volumes:
       - ./data/knowledge-map:/data
+    depends_on:
+      knowledge-map-postgres:
+        condition: service_healthy
+      neo4j:
+        condition: service_started
+      qdrant:
+        condition: service_started
+      fuseki:
+        condition: service_started
     networks:
       - kgplatform
 
@@ -223,6 +267,7 @@ services:
       - FUSEKI_DATASET_1=kgbuilder
       - FUSEKI_DATASET_2=kgbuilder-staging
       - FUSEKI_DATASET_3=lawgraph
+      - FUSEKI_DATASET_4=knowledge-map
     networks:
       - kgplatform
 

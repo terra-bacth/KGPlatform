@@ -8,6 +8,7 @@ metadata:
 data:
   DOCUMENT_INBOX: /data/inbox
   KNOWLEDGE_MAP_DATA: /data/output
+  RAW_DOCUMENT_RETENTION_DAYS: "30"
   VLLM_BASE_URL: http://vllm:8000/v1
   VLLM_MODEL: auto
   VLLM_EXTRACTION_BASE_URL: ""
@@ -16,6 +17,14 @@ data:
   VLLM_MAP_MODEL: ""
   EMBEDDING_BASE_URL: ""
   EMBEDDING_MODEL: bge-m3:latest
+  PROJECT_TO_LEGACY_STACK: "true"
+  NEO4J_URI: bolt://neo4j:7687
+  NEO4J_USER: neo4j
+  QDRANT_URL: http://qdrant:6333
+  QDRANT_COLLECTION: knowledge-map
+  FUSEKI_URL: http://fuseki:3030
+  FUSEKI_DATASET: knowledge-map
+  FUSEKI_USER: admin
   SCAN_INTERVAL_SECONDS: "60"
   REQUIRE_API_TOKEN: "true"
   MAX_DOCUMENT_CHARS: "600000"
@@ -43,6 +52,8 @@ metadata:
     app.kubernetes.io/part-of: kgplatform
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: knowledge-map
@@ -64,6 +75,11 @@ spec:
             - configMapRef:
                 name: knowledge-map-config
           env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: knowledge-map-db
+                  key: database-url
             - name: API_BEARER_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -80,6 +96,24 @@ spec:
                 secretKeyRef:
                   name: knowledge-map-api
                   key: embedding-api-key
+                  optional: true
+            - name: NEO4J_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: knowledge-map-api
+                  key: neo4j-password
+                  optional: true
+            - name: QDRANT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: knowledge-map-api
+                  key: qdrant-api-key
+                  optional: true
+            - name: FUSEKI_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: knowledge-map-api
+                  key: fuseki-password
                   optional: true
           volumeMounts:
             - name: data
@@ -184,3 +218,165 @@ spec:
       ports:
         - protocol: TCP
           port: 11434
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: my-project
+          podSelector:
+            matchLabels:
+              app: knowledge-map-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    # Rebuildable projections to the legacy graph stack.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: my-project
+          podSelector:
+            matchLabels:
+              app: neo4j
+      ports:
+        - protocol: TCP
+          port: 7687
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: my-project
+          podSelector:
+            matchLabels:
+              app: qdrant
+      ports:
+        - protocol: TCP
+          port: 6333
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: my-project
+          podSelector:
+            matchLabels:
+              app: fuseki
+      ports:
+        - protocol: TCP
+          port: 3030
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: knowledge-map-postgres
+  labels:
+    app: postgres
+    app.kubernetes.io/name: knowledge-map-postgres
+    app.kubernetes.io/part-of: kgplatform
+spec:
+  selector:
+    app: knowledge-map-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: knowledge-map-postgres
+  labels:
+    app: knowledge-map-postgres
+    app.kubernetes.io/part-of: kgplatform
+spec:
+  serviceName: knowledge-map-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: knowledge-map-postgres
+  template:
+    metadata:
+      labels:
+        app: knowledge-map-postgres
+        app.kubernetes.io/name: knowledge-map-postgres
+        app.kubernetes.io/part-of: kgplatform
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: postgres
+          image: image-registry.openshift-image-registry.svc:5000/my-project/pgvector-postgres:16
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: knowledge_map
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: knowledge-map-db
+                  key: postgres-user
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: knowledge-map-db
+                  key: postgres-password
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+          resources:
+            requests:
+              cpu: 250m
+              memory: 1Gi
+            limits:
+              cpu: "4"
+              memory: 8Gi
+          startupProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+            failureThreshold: 30
+            periodSeconds: 10
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          app.kubernetes.io/name: knowledge-map-postgres
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 30Gi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: knowledge-map-postgres-ingress
+  labels:
+    app.kubernetes.io/part-of: kgplatform
+spec:
+  podSelector:
+    matchLabels:
+      app: knowledge-map-postgres
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: knowledge-map
+      ports:
+        - protocol: TCP
+          port: 5432

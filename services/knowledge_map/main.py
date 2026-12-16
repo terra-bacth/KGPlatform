@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import hmac
+import logging
 import math
 from pathlib import Path
 import os
@@ -15,12 +16,16 @@ from starlette.requests import Request
 
 from .extractors import SUPPORTED_EXTENSIONS
 from .pipeline import KnowledgeMapPipeline
+from .projections import ProjectionDispatcher
 
 INBOX = Path(os.getenv("DOCUMENT_INBOX", "data/knowledge-map/inbox"))
 DATA_DIR = Path(os.getenv("KNOWLEDGE_MAP_DATA", "data/knowledge-map/output"))
 VLLM_URL = os.getenv("VLLM_BASE_URL", "http://vllm:8000/v1")
 VLLM_MODEL = os.getenv("VLLM_MODEL", "auto")
 SCAN_INTERVAL = max(0, int(os.getenv("SCAN_INTERVAL_SECONDS", "60")))
+DATABASE_URL = os.getenv("DATABASE_URL", "")
+RAW_RETENTION_DAYS = max(1, int(os.getenv("RAW_DOCUMENT_RETENTION_DAYS", "30")))
+logger = logging.getLogger(__name__)
 PIPELINE = KnowledgeMapPipeline(INBOX, DATA_DIR, VLLM_URL, VLLM_MODEL,
                                 os.getenv("VLLM_API_KEY", ""),
                                 float(os.getenv("VLLM_REQUEST_TIMEOUT", "300")),
@@ -31,20 +36,29 @@ PIPELINE = KnowledgeMapPipeline(INBOX, DATA_DIR, VLLM_URL, VLLM_MODEL,
                                 os.getenv("VLLM_MAP_MODEL", ""),
                                 os.getenv("EMBEDDING_BASE_URL", ""),
                                 os.getenv("EMBEDDING_MODEL", "bge-m3:latest"),
-                                os.getenv("EMBEDDING_API_KEY", ""))
+                                os.getenv("EMBEDDING_API_KEY", ""),
+                                DATABASE_URL, RAW_RETENTION_DAYS)
 stop_watcher = threading.Event()
 watcher: threading.Thread | None = None
 
 
 def _watch() -> None:
+    dispatcher = ProjectionDispatcher(PIPELINE.store) if PIPELINE.store else None
     while not stop_watcher.wait(SCAN_INTERVAL):
-        if PIPELINE.has_pending_documents():
-            PIPELINE.run_batch()
+        try:
+            PIPELINE.prune_expired_sources()
+            if PIPELINE.has_pending_documents():
+                PIPELINE.run_batch()
+            if dispatcher:
+                dispatcher.dispatch_pending()
+        except Exception:
+            logger.exception("Background knowledge-map worker cycle failed")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global watcher
+    PIPELINE.initialize_store()
     if SCAN_INTERVAL > 0:
         stop_watcher.clear()
         watcher = threading.Thread(target=_watch, name="document-folder-watcher", daemon=True)
@@ -80,9 +94,12 @@ async def private_api_guard(request: Request, call_next):
 def health():
     model_ready = PIPELINE.model_ready()
     embedding_ready = PIPELINE.embedding_ready()
-    ready = model_ready and embedding_ready is not False
+    database_ready = PIPELINE.database_ready()
+    ready = model_ready and embedding_ready is not False and database_ready is not False
     return {"status": "ok" if ready else "degraded", "service": "knowledge-map",
             "vllm_reachable": model_ready, "embedding_reachable": embedding_ready,
+            "database_reachable": database_ready,
+            "raw_document_retention_days": RAW_RETENTION_DAYS,
             "models": {"document_extraction": PIPELINE.extraction_model, "map_synthesis": PIPELINE.map_model,
                        "embeddings": PIPELINE.embedding_model if PIPELINE.embedding_base_url else None},
             "inbox": str(INBOX), "scan_interval_seconds": SCAN_INTERVAL}
@@ -149,6 +166,16 @@ def get_batch(batch_id: str):
     return batch
 
 
+@app.get("/api/v1/batches/{batch_id}/projections")
+def get_projection_status(batch_id: str):
+    if "/" in batch_id or ".." in batch_id:
+        raise HTTPException(status_code=400, detail="Invalid batch id.")
+    status = PIPELINE.projection_status(batch_id)
+    if status is None:
+        raise HTTPException(status_code=404, detail="No projection event exists for this batch.")
+    return status
+
+
 @app.get("/api/v1/knowledge-map")
 def knowledge_map():
     result = PIPELINE.latest_map()
@@ -161,28 +188,54 @@ def search_knowledge_map(q: str = Query(min_length=1, max_length=2000), limit: i
     result = PIPELINE.latest_map()
     if result is None:
         raise HTTPException(status_code=404, detail="No completed knowledge map exists yet.")
-    if not PIPELINE.embedding_base_url:
-        raise HTTPException(status_code=503, detail="Semantic search is disabled; configure EMBEDDING_BASE_URL and build a batch.")
-    index_path = PIPELINE.batches_dir / result["batch_id"] / "semantic_index.json"
-    if not index_path.is_file():
-        raise HTTPException(status_code=404, detail="No semantic index exists for the latest map; run a new batch.")
-    try:
-        index = json.loads(index_path.read_text(encoding="utf-8"))
-        query_vector = PIPELINE.embed_texts([q])[0]
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail="The configured embedding endpoint could not process this query.") from exc
-    scored = []
-    for item in index.get("items", []):
-        vector = item.get("vector", [])
-        if len(vector) != len(query_vector):
-            continue
-        dot = sum(a * b for a, b in zip(query_vector, vector))
-        norm_a = math.sqrt(sum(a * a for a in query_vector))
-        norm_b = math.sqrt(sum(b * b for b in vector))
-        similarity = dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
-        scored.append({key: value for key, value in item.items() if key != "vector"} | {"similarity": similarity})
-    scored.sort(key=lambda item: item["similarity"], reverse=True)
-    return {"query": q, "model": index.get("model"), "results": scored[:limit]}
+    keyword_results = PIPELINE.store.search_keywords(q, limit * 3) if PIPELINE.store else []
+    semantic_results = []
+    embedding_used = False
+    semantic_enabled = bool(PIPELINE.embedding_base_url and result.get("semantic_search", {}).get("enabled"))
+    if semantic_enabled:
+        index_path = PIPELINE.batches_dir / result["batch_id"] / "semantic_index.json"
+        try:
+            query_vector = PIPELINE.embed_texts([q])[0]
+            if PIPELINE.store:
+                model = result["semantic_search"].get("model") or PIPELINE.embedding_model
+                semantic_results = PIPELINE.store.search_embeddings(query_vector, model, limit * 3)
+            else:
+                if not index_path.is_file():
+                    raise HTTPException(status_code=404, detail="Semantic index artifact not found.")
+                index = json.loads(index_path.read_text(encoding="utf-8"))
+                for item in index.get("items", []):
+                    vector = item.get("vector", [])
+                    if len(vector) != len(query_vector):
+                        continue
+                    dot = sum(a * b for a, b in zip(query_vector, vector))
+                    norm_a = math.sqrt(sum(a * a for a in query_vector))
+                    norm_b = math.sqrt(sum(b * b for b in vector))
+                    similarity = dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
+                    semantic_results.append({key: value for key, value in item.items() if key != "vector"} |
+                                            {"similarity": similarity})
+                semantic_results.sort(key=lambda item: item["similarity"], reverse=True)
+            embedding_used = True
+        except HTTPException:
+            raise
+        except Exception as exc:
+            if not keyword_results:
+                raise HTTPException(status_code=503, detail="The configured embedding endpoint or vector store could not process this query.") from exc
+
+    if not PIPELINE.store and not embedding_used:
+        raise HTTPException(status_code=503, detail="Search requires PostgreSQL keyword search or a configured embedding index.")
+    fused: dict[tuple[str, str], dict[str, Any]] = {}
+    for source, items in (("keyword", keyword_results), ("semantic", semantic_results)):
+        for rank, item in enumerate(items, start=1):
+            key = (str(item.get("kind", "item")), str(item.get("id", item.get("text", ""))))
+            entry = fused.setdefault(key, {k: v for k, v in item.items()
+                                           if k not in {"similarity", "keyword_rank"}})
+            entry["rrf_score"] = entry.get("rrf_score", 0.0) + 1.0 / (60 + rank)
+            entry.setdefault("matched_by", []).append(source)
+            if "similarity" in item:
+                entry["similarity"] = item["similarity"]
+    ranked = sorted(fused.values(), key=lambda item: item["rrf_score"], reverse=True)
+    return {"query": q, "mode": "hybrid" if embedding_used and keyword_results else
+            "semantic" if embedding_used else "keyword", "results": ranked[:limit]}
 
 
 @app.get("/api/v1/knowledge-map/{artifact}")
