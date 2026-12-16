@@ -212,4 +212,5 @@ data/neo4j/*
 data/qdrant/*
 data/fuseki/*
 data/shared/change_requests/*
+data/knowledge-map/*
 !data/**/.gitkeep

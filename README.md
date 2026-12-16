@@ -1,6 +1,6 @@
 # KGPlatform
 
-Orchestration repository that wires **KnowledgeGraphBuilder**, **GraphQAAgent**, and **OntologyExtender** into a single Docker Compose deployment. This repo contains no application logic — all development, benchmarking, and experimentation happens inside the individual submodule repositories.
+Platform repository that wires **KnowledgeGraphBuilder**, **GraphQAAgent**, and **OntologyExtender** into a Docker Compose deployment, and includes a first-party, CPU-only **Private Knowledge Map** service for batch document intake on in-house vLLM. Existing research submodules remain independently developed; the new service lives in `services/knowledge_map/` and has an OpenShift deployment path.
 
 | Repository | Purpose | Branch |
 |-----------|---------|--------|
@@ -34,6 +34,34 @@ Orchestration repository that wires **KnowledgeGraphBuilder**, **GraphQAAgent**,
                     │  Ollama ×3 (auto model pull)              │
                     └───────────────────────────────────────────┘
 ```
+
+## Private batch knowledge maps (CPU + in-house vLLM)
+
+The optional **Knowledge Map** service turns a watched inbox of documents into a corpus-level topic taxonomy, concept/relationship ontology and cross-document entity graph. It batches all new or changed files together, stores extraction results and JSON artifacts on persistent storage, and calls only the in-house model endpoints you configure. Optional embedding support uses Ollama's OpenAI-compatible `/v1/embeddings` endpoint (the supplied `bge-m3:latest` model) to enable semantic entity/relationship search. The service itself is CPU-only and requires no external AI API. This is a standalone addition; the existing Compose deployment below still runs the original research stack.
+
+### Run locally with Docker Compose
+
+1. Configure `.env` with the in-house vLLM `/v1` URL and model ID from that endpoint's `/models` response. `VLLM_MODEL=auto` selects the first advertised model; for predictable selection, set the exact model ID. Extraction and map synthesis can use different endpoints/models via `VLLM_EXTRACTION_*` and `VLLM_MAP_*`; blank role-specific settings inherit the shared `VLLM_*` values. For the sample routes you provided, use model IDs `Qwen/Qwen3-30B-A3B`, `meta-llama/Llama-4-Scout-17B-16E-Instruct`, or `meta-llama/Llama-3.1-8B-Instruct` exactly as advertised. Prefer cluster-internal vLLM Service DNS (rather than an external-facing Route hostname) on OpenShift. The vLLM service must be reachable from the Compose network. `.env.example` includes the supplied Ollama `bge-m3:latest` route; configure `EMBEDDING_BASE_URL` to its OpenAI-compatible `/v1` address. When enabled, batch builds index entity names and relationship phrases; if embeddings are not configured, map generation still works and semantic search is disabled.
+2. Start just the CPU service: `docker compose --profile knowledge-map up -d --build knowledge-map-api`.
+3. Place files in `data/knowledge-map/inbox/`; a batch scan runs every 60 seconds. Or trigger one with `curl -X POST http://localhost:8004/api/v1/batches/scan`.
+4. Inspect the map at `GET http://localhost:8004/api/v1/knowledge-map` or the separated JSON artifacts at `/api/v1/knowledge-map/taxonomy`, `/ontology` and `/graph`. Batch progress is at `/api/v1/batches`.
+
+The API also accepts multiple files in one authenticated/unauthenticated (depending on configuration) multipart request at `POST /api/v1/batches/upload`. Supported formats: PDF (text-based), DOCX, XLSX/XLSM, PPTX, EML, CSV, TXT, Markdown, HTML, XML and JSON. Scanned PDFs need an in-house OCR stage; legacy binary `.doc`/`.xls`/`.ppt` files are not supported directly. Original documents remain in the cluster-mounted inbox; extracted facts, maps and the optional vector index are stored on the persistent volume. Document text goes only to your configured generation endpoint; only extracted entity names and relationship phrases go to the embedding endpoint. Use cluster-internal model Services, restrict network access, and enable API bearer authentication before exposing this service.
+
+### Deploy on OpenShift
+
+See [`openshift/knowledge-map/README.md`](openshift/knowledge-map/README.md) and `openshift/knowledge-map/resources.yaml` for CPU resource limits, persistent storage, arbitrary-UID security settings, internal service wiring and authenticated deployment steps. The OpenShift manifest deliberately creates no public Route.
+
+### API contract
+
+- `GET /health` — API, configured vLLM and optional embedding endpoint reachability.
+- `GET /api/v1/documents` — supported files discovered in the inbox.
+- `POST /api/v1/batches/scan` / `POST /api/v1/batches/upload` — queue a batch.
+- `GET /api/v1/batches` and `/api/v1/batches/{batch_id}` — batch history/status.
+- `GET /api/v1/knowledge-map` — latest complete corpus snapshot; sibling endpoints return taxonomy, ontology or graph.
+- `GET /api/v1/knowledge-map/search?q=...&limit=10` — semantic search over graph entities and relationships when embeddings are configured.
+
+Set `REQUIRE_KNOWLEDGE_MAP_API_TOKEN=true` and `KNOWLEDGE_MAP_API_TOKEN` in Compose, or create the Kubernetes Secret described in the OpenShift guide. Keep the API internal even with bearer authentication.
 
 ## Quick Start
 
@@ -78,6 +106,7 @@ One command brings up all infrastructure, pulls Ollama models, and starts three 
 | GraphQA API | 8002 | http://localhost:8002/docs | Ontology-informed GraphRAG QA |
 | Ontology API | 8010 | http://localhost:8010/docs | Human-in-the-loop ontology extension |
 | Frontend | 8501 | http://localhost:8501 | Streamlit UI (Build KG, QA Chat, Ontology, Review) |
+| Private Knowledge Map | 8004 | http://localhost:8004/docs | Optional CPU-only batch document → taxonomy, ontology and graph API |
 | Neo4j | 7474 | http://localhost:7474 | Graph database browser (bolt: 7687) |
 | Qdrant | 6333 | http://localhost:6333/dashboard | Vector store dashboard |
 | Fuseki | 3030 | http://localhost:3030 | SPARQL endpoint |

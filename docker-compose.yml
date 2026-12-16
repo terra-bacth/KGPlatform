@@ -1,4 +1,36 @@
 services:
+  # Optional CPU-only batch document intake and knowledge-map generation.
+  # Run with: docker compose --profile knowledge-map up -d knowledge-map-api
+  knowledge-map-api:
+    profiles: ["knowledge-map"]
+    build:
+      context: ./services/knowledge_map
+      dockerfile: Dockerfile
+    container_name: kgplatform-knowledge-map
+    restart: unless-stopped
+    ports:
+      - "8004:8004"
+    environment:
+      - DOCUMENT_INBOX=/data/inbox
+      - KNOWLEDGE_MAP_DATA=/data/output
+      - VLLM_BASE_URL=${VLLM_BASE_URL:-http://vllm:8000/v1}
+      - VLLM_MODEL=${VLLM_MODEL:-auto}
+      - VLLM_EXTRACTION_BASE_URL=${VLLM_EXTRACTION_BASE_URL:-}
+      - VLLM_EXTRACTION_MODEL=${VLLM_EXTRACTION_MODEL:-}
+      - VLLM_MAP_BASE_URL=${VLLM_MAP_BASE_URL:-}
+      - VLLM_MAP_MODEL=${VLLM_MAP_MODEL:-}
+      - VLLM_API_KEY=${VLLM_API_KEY:-}
+      - EMBEDDING_BASE_URL=${EMBEDDING_BASE_URL:-}
+      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-bge-m3:latest}
+      - EMBEDDING_API_KEY=${EMBEDDING_API_KEY:-}
+      - API_BEARER_TOKEN=${KNOWLEDGE_MAP_API_TOKEN:-}
+      - REQUIRE_API_TOKEN=${REQUIRE_KNOWLEDGE_MAP_API_TOKEN:-false}
+      - SCAN_INTERVAL_SECONDS=${SCAN_INTERVAL_SECONDS:-60}
+    volumes:
+      - ./data/knowledge-map:/data
+    networks:
+      - kgplatform
+
   # ============================================================
   # API SERVICES — built from submodule repos
   # ============================================================
